@@ -165,7 +165,7 @@ flowchart TD
     Filter --> HasBugs{Unprocessed bugs?}
     HasBugs -->|No| Sleep[Sleep poll interval]
     HasBugs -->|Yes| FetchPR[Fetch PR details, skip closed PRs]
-    FetchPR --> Clone[Clone/fetch repo, checkout PR head branch]
+    FetchPR --> Clone[Clone/fetch repo, create a worktree at the PR head]
     Clone --> Claude["Run claude -p with Edit tools"]
     Claude --> Changes{Changes made?}
     Changes -->|No| Record[Record bugs as processed]
@@ -180,7 +180,7 @@ flowchart TD
 
 | Module | Responsibility |
 |---|---|
-| `main.ts` | `FixoolyDaemon` polling loop, parallel PR processing, graceful shutdown |
+| `main.ts` | `FixoolyDaemon` polling loop, parallel PR processing, graceful shutdown, single-instance lock |
 | `config.ts` | Loads and validates `AUTOFIX_*` environment variables |
 | `bugbotMonitor.ts` | Efficient repo-level scanning, resolved thread filtering, bug discovery |
 | `bugParser.ts` | Parses `cursor[bot]` comment bodies into structured `BugbotBug` objects |
