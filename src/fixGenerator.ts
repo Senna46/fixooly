@@ -14,7 +14,7 @@
 import { execFile, spawn } from "child_process";
 import { existsSync } from "fs";
 import { readFile } from "fs/promises";
-import { mkdir, rm } from "fs/promises";
+import { mkdir, readdir, rm } from "fs/promises";
 import { dirname, join, resolve as pathResolve } from "path";
 import { promisify } from "util";
 
@@ -103,7 +103,7 @@ export class FixGenerator {
       worktreeDir = await this.setupRepoAndWorktree(pr, gitToken);
 
       // Phase 3: Gather context from the worktree
-      const prDiff = await this.getPrDiff(worktreeDir, pr, gitToken);
+      const prDiff = await this.getPrDiff(worktreeDir, pr);
       const changedFileContents = await this.getChangedFileContents(
         worktreeDir,
         prDiff
@@ -142,6 +142,7 @@ export class FixGenerator {
       const commitSummary = parseCommitMessage(claudeOutput);
       const commitSha = await this.commitAndPush(
         worktreeDir,
+        `${pr.owner}/${pr.repo}`,
         pr.headRef,
         bugs,
         commitSummary,
@@ -187,10 +188,11 @@ export class FixGenerator {
   // Repository cloning and management (serialized per repo)
   // ============================================================
 
-  // Clone/fetch and worktree creation both modify the shared .git
-  // directory (object database, refs, worktree registry). They are
-  // grouped under a single per-repo lock so concurrent PR fixes on
-  // the same repo don't race on these shared structures.
+  // Every git operation that writes the shared clone's refs or worktree
+  // registry runs under one per-repo lock: clone/fetch and worktree add
+  // here, worktree removal in cleanupWorktreeWithLock, and the push /
+  // rebase-retry fetch in commitAndPush. Operations that only touch one
+  // worktree (diff, status, add, commit, rebase) run unlocked.
   private async setupRepoAndWorktree(
     pr: PullRequest,
     gitToken: string
@@ -214,6 +216,63 @@ export class FixGenerator {
     await this.repoMutex.withLock(repoKey, () =>
       this.cleanupWorktree(repoDir, worktreeDir)
     );
+  }
+
+  // Remove worktrees left behind when a previous process was stopped
+  // mid-fix (launchd restart, crash): its finally block never ran, and a
+  // leftover is otherwise only replaced when the same PR is fixed again.
+  // Call once at startup, before any fix starts. The single-instance lock
+  // guarantees no other daemon is using them, so everything under
+  // .worktrees is stale at that point.
+  async cleanupStaleWorktrees(): Promise<void> {
+    const worktreesRoot = join(this.config.workDir, ".worktrees");
+    if (!existsSync(worktreesRoot)) return;
+
+    const staleWorktrees: string[] = [];
+    const affectedRepoDirs: string[] = [];
+    try {
+      for (const owner of await readdir(worktreesRoot, { withFileTypes: true })) {
+        if (!owner.isDirectory()) continue;
+        const ownerDir = join(worktreesRoot, owner.name);
+        for (const repo of await readdir(ownerDir, { withFileTypes: true })) {
+          if (!repo.isDirectory()) continue;
+          const entries = await readdir(join(ownerDir, repo.name));
+          if (entries.length === 0) continue;
+          staleWorktrees.push(
+            ...entries.map((entry) => `${owner.name}/${repo.name}/${entry}`)
+          );
+          affectedRepoDirs.push(join(this.config.workDir, owner.name, repo.name));
+        }
+      }
+
+      await rm(worktreesRoot, { recursive: true, force: true });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      logger.warn("Failed to remove stale worktrees at startup.", {
+        worktreesRoot,
+        error: message,
+      });
+      return;
+    }
+
+    // Drop the registrations of the deleted directories from each clone.
+    for (const repoDir of affectedRepoDirs) {
+      if (!existsSync(join(repoDir, ".git"))) continue;
+      try {
+        await this.execGit(repoDir, ["worktree", "prune"], null, {
+          quiet: true,
+        });
+      } catch {
+        logger.warn("Failed to prune worktree registrations.", { repoDir });
+      }
+    }
+
+    if (staleWorktrees.length > 0) {
+      logger.info(
+        `Removed ${staleWorktrees.length} stale worktree(s) left by a previous run.`,
+        { worktrees: staleWorktrees }
+      );
+    }
   }
 
   private async ensureRepoClone(
@@ -272,7 +331,7 @@ export class FixGenerator {
     // that couldn't finish git worktree remove). Without this, a stale
     // registration for the same PR would block worktree add below.
     try {
-      await this.execGit(repoDir, ["worktree", "prune"]);
+      await this.execGit(repoDir, ["worktree", "prune"], null, { quiet: true });
     } catch {
       // best-effort; worktree add will fail with a clear message if needed
     }
@@ -288,11 +347,11 @@ export class FixGenerator {
           "remove",
           "--force",
           worktreeDir,
-        ]);
+        ], null, { quiet: true });
       } catch {
         await rm(worktreeDir, { recursive: true, force: true });
         try {
-          await this.execGit(repoDir, ["worktree", "prune"]);
+          await this.execGit(repoDir, ["worktree", "prune"], null, { quiet: true });
         } catch {
           // best-effort
         }
@@ -315,7 +374,7 @@ export class FixGenerator {
       // registration, or the registration may exist without the directory.
       await rm(worktreeDir, { recursive: true, force: true });
       try {
-        await this.execGit(repoDir, ["worktree", "prune"]);
+        await this.execGit(repoDir, ["worktree", "prune"], null, { quiet: true });
       } catch {
         // best-effort
       }
@@ -342,12 +401,12 @@ export class FixGenerator {
         "remove",
         "--force",
         worktreeDir,
-      ]);
+      ], null, { quiet: true });
     } catch {
       // If git worktree remove fails, clean up manually
       try {
         await rm(worktreeDir, { recursive: true, force: true });
-        await this.execGit(repoDir, ["worktree", "prune"]);
+        await this.execGit(repoDir, ["worktree", "prune"], null, { quiet: true });
       } catch {
         logger.warn("Failed to clean up worktree.", { worktreeDir });
       }
@@ -535,6 +594,9 @@ export class FixGenerator {
             stderr: stderr.substring(0, 1000) || "(empty)",
             stdoutTail: stdout.substring(Math.max(0, stdout.length - 2000)) || "(empty)",
           });
+          // The actionable cause (usage limit, expired auth) is printed by the
+          // CLI rather than raised as an exit reason, so carry it in the error
+          // message — callers classify failures from that message alone.
           reject(
             new Error(
               `claude -p fix generation exited with code ${code}. ${extractFailureDetail(stdout, stderr)}`
@@ -765,16 +827,13 @@ export class FixGenerator {
   // PR context: diff and changed file contents
   // ============================================================
 
-  private async getPrDiff(
-    dir: string,
-    pr: PullRequest,
-    gitToken: string
-  ): Promise<string> {
+  // Local-only: origin/<baseRef> was fetched during setup, so no token.
+  private async getPrDiff(dir: string, pr: PullRequest): Promise<string> {
     try {
       const diff = await this.execGit(dir, [
         "diff",
         `origin/${pr.baseRef}...HEAD`,
-      ], gitToken);
+      ]);
 
       logger.info("Retrieved PR diff.", {
         diffLength: diff.length,
@@ -855,6 +914,7 @@ export class FixGenerator {
 
   private async commitAndPush(
     dir: string,
+    repoKey: string,
     branchName: string,
     bugs: BugbotBug[],
     commitSummary: string | null,
@@ -877,7 +937,14 @@ export class FixGenerator {
       "commit", "-m", commitMessage,
     ]);
 
-    await this.pushWithRebaseRetry(dir, branchName, gitToken);
+    // Push and the rebase-retry fetch write refs/remotes/origin/* in the
+    // shared clone's .git (a successful push records the new remote tip
+    // too), so they take the per-repo lock like clone/fetch and worktree
+    // setup. The rebase between them is local and short, so the whole
+    // retry loop runs under the lock.
+    await this.repoMutex.withLock(repoKey, () =>
+      this.pushWithRebaseRetry(dir, branchName, gitToken)
+    );
 
     // Read the sha only after pushing: a rebase retry rewrites the commit.
     return (await this.execGit(dir, ["rev-parse", "HEAD"])).trim();
@@ -902,6 +969,7 @@ export class FixGenerator {
   // the new tip and try again instead of discarding a finished generation.
   // A rebase conflict aborts cleanly and rethrows the original push error
   // so the normal retry policy takes over.
+  // Caller must hold the repo mutex (see commitAndPush).
   private async pushWithRebaseRetry(
     dir: string,
     branchName: string,
@@ -950,10 +1018,13 @@ export class FixGenerator {
     }
   }
 
+  // quiet: the caller expects this command may fail and handles it (e.g.
+  // best-effort worktree cleanup), so log the failure at debug, not error.
   private async execGit(
     cwd: string,
     args: string[],
-    token: string | null = null
+    token: string | null = null,
+    options: { quiet?: boolean } = {}
   ): Promise<string> {
     logger.debug(`git ${args.join(" ")}`, { cwd });
     const authArgs = buildGitAuthArgs(token);
@@ -967,7 +1038,8 @@ export class FixGenerator {
       return stdout;
     } catch (error) {
       const execError = error as { message?: string; stderr?: string; stdout?: string; code?: number | string };
-      logger.error(`git ${args.join(" ")} failed.`, {
+      const log = options.quiet ? logger.debug : logger.error;
+      log(`git ${args.join(" ")} failed.`, {
         cwd,
         exitCode: execError.code,
         stderr: sanitizeGitError(execError.stderr?.trim() || "(empty)"),

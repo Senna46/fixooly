@@ -1,7 +1,8 @@
 // Concurrency control utilities for Fixooly daemon.
 // ConcurrencyLimiter restricts the number of concurrent async operations
 // using a semaphore pattern. KeyedMutex provides per-key mutual exclusion
-// for serializing access to shared resources (e.g. per-repo git clone/fetch).
+// for serializing access to shared resources (e.g. git operations that
+// write a repo's shared .git directory).
 // Limitations: Single-process only; relies on JavaScript's single-threaded
 //   event loop for atomicity of synchronous sections.
 

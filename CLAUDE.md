@@ -63,9 +63,12 @@ review comments, parses bug reports, and auto-fixes them using Claude Code
 - State: SQLite processed_bugs table with bug_id PRIMARY KEY prevents duplicates
 - Repo cloning: Repos cloned to {workDir}/{owner}/{repo}/; reused with git fetch
 - Git worktrees: Each PR gets an isolated worktree at {workDir}/.worktrees/{owner}/{repo}/pr-{number}
-  so multiple PRs (even from the same repo) can be fixed in parallel
+  so multiple PRs (even from the same repo) can be fixed in parallel.
+  Worktrees left by an interrupted run are removed at daemon startup
 - Concurrency: ConcurrencyLimiter controls max parallel claude -p runs;
-  KeyedMutex serializes per-repo clone/fetch; worktrees are independent
+  KeyedMutex serializes, per repo, every git operation that writes the shared
+  clone's .git: clone/fetch, worktree add/remove, and push with its
+  rebase-retry fetch. Work inside a single worktree runs unlocked
 - Git auth for clone/fetch: Installation access tokens via http.extraheader
 - Git push: Uses AUTOFIX_PUSH_TOKEN (classic PAT) if set, otherwise installation
   token. PAT is needed to trigger webhook events for other integrations.
@@ -74,7 +77,7 @@ review comments, parses bug reports, and auto-fixes them using Claude Code
 
 - The daemon processes PRs in parallel (AUTOFIX_CONCURRENCY, default 1)
 - Bug parser depends on Cursor Bugbot comment format which may change
-- Fix generator has a 10-minute timeout for claude -p
+- Fix generator times out claude -p after AUTOFIX_CLAUDE_TIMEOUT_SECONDS (default 10 minutes)
 - Git operations have a 2-minute timeout
 - Fixes commit directly to the PR head branch (no separate fix branch)
 - No dependency on gh CLI or GH_TOKEN; authentication is via GitHub App

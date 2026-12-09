@@ -60,6 +60,10 @@ class FixoolyDaemon {
 
     await this.verifyPrerequisites();
 
+    // A restart that interrupted running fixes leaves their worktrees on
+    // disk. The single-instance lock is already held, so none are in use.
+    await this.fixGenerator.cleanupStaleWorktrees();
+
     this.github = await GitHubClient.createFromApp(
       this.config.appId,
       this.config.privateKey
