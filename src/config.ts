@@ -9,7 +9,7 @@ import { readFileSync } from "fs";
 
 import { config as dotenvConfig } from "dotenv";
 import { homedir } from "os";
-import { join } from "path";
+import { join, resolve } from "path";
 
 import type { ClaudeEffort, Config, LogLevel } from "./types.js";
 
@@ -47,7 +47,11 @@ export function loadConfig(): Config {
   );
 
   const defaultWorkDir = join(homedir(), ".fixooly", "repos");
-  const workDir = process.env.AUTOFIX_WORK_DIR?.trim() || defaultWorkDir;
+  // Resolve to absolute path so git worktree paths are unambiguous
+  // regardless of process cwd. A relative AUTOFIX_WORK_DIR would otherwise
+  // cause worktree add (which runs from the clone dir) and other code
+  // (which uses the path from process cwd) to disagree on the location.
+  const workDir = resolve(process.env.AUTOFIX_WORK_DIR?.trim() || defaultWorkDir);
 
   const defaultDbPath = join(homedir(), ".fixooly", "state.db");
   const dbPath = process.env.AUTOFIX_DB_PATH?.trim() || defaultDbPath;

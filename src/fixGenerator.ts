@@ -97,13 +97,10 @@ export class FixGenerator {
     const repoDir = join(this.config.workDir, pr.owner, pr.repo);
 
     try {
-      // Phase 1: Ensure the shared clone exists and is up to date.
-      // Serialized per repo so concurrent PR fixes don't race on clone/fetch.
-      await this.ensureRepoCloneWithLock(pr, gitToken);
-
-      // Phase 2: Create an isolated worktree for this PR so multiple PRs
-      // (even from the same repo) can be fixed in parallel.
-      worktreeDir = await this.prepareWorktree(repoDir, pr);
+      // Phase 1: Ensure the shared clone exists and is up to date, then
+      // create a worktree. Both operations touch the shared .git directory
+      // (refs, worktree registry) and are serialized per repo via the mutex.
+      worktreeDir = await this.setupRepoAndWorktree(pr, gitToken);
 
       // Phase 3: Gather context from the worktree
       const prDiff = await this.getPrDiff(worktreeDir, pr, gitToken);
@@ -181,7 +178,7 @@ export class FixGenerator {
       throw error;
     } finally {
       if (worktreeDir) {
-        await this.cleanupWorktree(repoDir, worktreeDir);
+        await this.cleanupWorktreeWithLock(repoDir, pr, worktreeDir);
       }
     }
   }
@@ -190,13 +187,32 @@ export class FixGenerator {
   // Repository cloning and management (serialized per repo)
   // ============================================================
 
-  private async ensureRepoCloneWithLock(
+  // Clone/fetch and worktree creation both modify the shared .git
+  // directory (object database, refs, worktree registry). They are
+  // grouped under a single per-repo lock so concurrent PR fixes on
+  // the same repo don't race on these shared structures.
+  private async setupRepoAndWorktree(
     pr: PullRequest,
     gitToken: string
   ): Promise<string> {
     const repoKey = `${pr.owner}/${pr.repo}`;
-    return this.repoMutex.withLock(repoKey, () =>
-      this.ensureRepoClone(pr, gitToken)
+    return this.repoMutex.withLock(repoKey, async () => {
+      await this.ensureRepoClone(pr, gitToken);
+      const repoDir = join(this.config.workDir, pr.owner, pr.repo);
+      return this.prepareWorktree(repoDir, pr);
+    });
+  }
+
+  // Worktree removal also modifies the shared .git/worktrees registry.
+  // Run it under the same per-repo lock.
+  private async cleanupWorktreeWithLock(
+    repoDir: string,
+    pr: PullRequest,
+    worktreeDir: string
+  ): Promise<void> {
+    const repoKey = `${pr.owner}/${pr.repo}`;
+    await this.repoMutex.withLock(repoKey, () =>
+      this.cleanupWorktree(repoDir, worktreeDir)
     );
   }
 
@@ -236,6 +252,8 @@ export class FixGenerator {
   // Create an isolated worktree for the given PR. The worktree starts at
   // the PR's head commit in detached HEAD mode so multiple PRs from the
   // same repo (even the same branch) don't conflict.
+  // Caller must hold the repo mutex — this method modifies the shared
+  // .git/worktrees registry.
   private async prepareWorktree(
     repoDir: string,
     pr: PullRequest
@@ -248,6 +266,16 @@ export class FixGenerator {
     );
     await mkdir(worktreeBase, { recursive: true });
     const worktreeDir = join(worktreeBase, `pr-${pr.number}`);
+
+    // Prune stale worktree registrations whose directories no longer
+    // exist (e.g. directory deleted manually or by a crashed cleanup
+    // that couldn't finish git worktree remove). Without this, a stale
+    // registration for the same PR would block worktree add below.
+    try {
+      await this.execGit(repoDir, ["worktree", "prune"]);
+    } catch {
+      // best-effort; worktree add will fail with a clear message if needed
+    }
 
     // Remove stale worktree from a crashed previous run
     if (existsSync(worktreeDir)) {
@@ -271,14 +299,28 @@ export class FixGenerator {
       }
     }
 
-    // Create worktree in detached HEAD mode at the PR's head commit
-    await this.execGit(repoDir, [
-      "worktree",
-      "add",
-      "--detach",
-      worktreeDir,
-      `origin/${pr.headRef}`,
-    ]);
+    // Create worktree in detached HEAD mode at the PR's head commit.
+    // If this fails partway through, clean up immediately so a stale
+    // directory or registration doesn't block subsequent attempts.
+    try {
+      await this.execGit(repoDir, [
+        "worktree",
+        "add",
+        "--detach",
+        worktreeDir,
+        `origin/${pr.headRef}`,
+      ]);
+    } catch (error) {
+      // Clean up partial state: directory may exist without a valid
+      // registration, or the registration may exist without the directory.
+      await rm(worktreeDir, { recursive: true, force: true });
+      try {
+        await this.execGit(repoDir, ["worktree", "prune"]);
+      } catch {
+        // best-effort
+      }
+      throw error;
+    }
 
     logger.debug("Worktree created.", {
       worktreeDir,
