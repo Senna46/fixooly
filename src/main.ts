@@ -4,14 +4,18 @@
 // the fixes directly to the PR head branch.
 // Uses GitHub App authentication; monitored repositories are auto-discovered
 // from App installations.
-// Limitations: Single-threaded; processes PRs sequentially
-//   within each polling cycle. Graceful shutdown on SIGINT/SIGTERM.
+// Supports parallel PR processing via AUTOFIX_CONCURRENCY. Each PR gets an
+// isolated git worktree so even multiple PRs on the same repo can be fixed
+// concurrently. When a transient failure (e.g. Claude usage limit) is
+// detected, running tasks complete but no new tasks are started.
+// Graceful shutdown on SIGINT/SIGTERM.
 
 import { createHash } from "crypto";
 import { mkdirSync, openSync, closeSync, unlinkSync, writeFileSync, readFileSync } from "fs";
 import { dirname, join } from "path";
 
 import { BugbotMonitor } from "./bugbotMonitor.js";
+import { ConcurrencyLimiter } from "./concurrency.js";
 import { loadConfig } from "./config.js";
 import { classifyFailure } from "./failureClassifier.js";
 import { FixGenerator, sanitizeGitError } from "./fixGenerator.js";
@@ -48,6 +52,7 @@ class FixoolyDaemon {
     logger.info("Configuration loaded.", {
       appId: this.config.appId,
       pollInterval: this.config.pollInterval,
+      concurrency: this.config.concurrency,
       claudeModel: this.config.claudeModel ?? "(default)",
       claudeEffort: this.config.claudeEffort ?? "(cli default)",
       claudeTimeoutMs: this.config.claudeTimeoutMs,
@@ -167,16 +172,34 @@ class FixoolyDaemon {
       { prCount: reports.length }
     );
 
-    for (const report of reports) {
-      if (this.isShuttingDown) break;
-      const outcome = await this.processReport(report);
-      if (outcome === "abort-cycle") {
-        logger.warn(
-          "Environment-level failure detected. Skipping the rest of this cycle.",
-          { remainingPrs: reports.length - reports.indexOf(report) - 1 }
-        );
-        break;
-      }
+    // A transient failure (e.g. Claude usage limit) means every subsequent
+    // PR will hit the same wall. When one is detected, let already-running
+    // tasks finish but do not start any new ones.
+    let transientFailureDetected = false;
+    const limiter = new ConcurrencyLimiter(this.config.concurrency);
+
+    const tasks = reports.map((report) =>
+      limiter.run(async () => {
+        if (this.isShuttingDown || transientFailureDetected) {
+          return;
+        }
+
+        const outcome = await this.processReport(report);
+
+        if (outcome === "abort-cycle") {
+          transientFailureDetected = true;
+          logger.warn(
+            "Environment-level failure detected. " +
+              "Waiting for running tasks to complete, skipping remaining PRs."
+          );
+        }
+      })
+    );
+
+    await Promise.allSettled(tasks);
+
+    if (transientFailureDetected) {
+      logger.warn("Polling cycle ended early due to transient failure.");
     }
   }
 

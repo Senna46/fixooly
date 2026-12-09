@@ -31,6 +31,7 @@ it only reads Cursor Bugbot review comments and generates fixes.
     main.ts
       -> config.ts
       -> logger.ts
+      -> concurrency.ts
       -> githubClient.ts
       -> state.ts
       -> bugbotMonitor.ts
@@ -38,6 +39,7 @@ it only reads Cursor Bugbot review comments and generates fixes.
            -> githubClient.ts
            -> state.ts
       -> fixGenerator.ts
+           -> concurrency.ts
       -> types.ts (shared by all)
 
 ## Key Interfaces

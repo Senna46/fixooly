@@ -28,7 +28,8 @@ review comments, parses bug reports, and auto-fixes them using Claude Code
       githubClient.ts      Octokit wrapper (GitHub App auth, PR list, review comments)
       bugbotMonitor.ts     Discovers unprocessed cursor[bot] bugs via App installations
       bugParser.ts         Parses Cursor Bugbot comment format into BugbotBug objects
-      fixGenerator.ts      Clones repo, runs claude -p, commits and pushes fixes
+      fixGenerator.ts      Clones repo, creates worktrees, runs claude -p, commits and pushes fixes
+      concurrency.ts       ConcurrencyLimiter and KeyedMutex for parallel PR processing
       state.ts             SQLite state tracking (processed_bugs table)
 
 ## Build and Run Commands
@@ -61,13 +62,17 @@ review comments, parses bug reports, and auto-fixes them using Claude Code
   stdin; allowed tools are Read, Edit, and limited Bash (git diff/status only)
 - State: SQLite processed_bugs table with bug_id PRIMARY KEY prevents duplicates
 - Repo cloning: Repos cloned to {workDir}/{owner}/{repo}/; reused with git fetch
+- Git worktrees: Each PR gets an isolated worktree at {workDir}/.worktrees/{owner}/{repo}/pr-{number}
+  so multiple PRs (even from the same repo) can be fixed in parallel
+- Concurrency: ConcurrencyLimiter controls max parallel claude -p runs;
+  KeyedMutex serializes per-repo clone/fetch; worktrees are independent
 - Git auth for clone/fetch: Installation access tokens via http.extraheader
 - Git push: Uses AUTOFIX_PUSH_TOKEN (classic PAT) if set, otherwise installation
   token. PAT is needed to trigger webhook events for other integrations.
 
 ## Important Notes
 
-- The daemon processes PRs sequentially (single-threaded)
+- The daemon processes PRs in parallel (AUTOFIX_CONCURRENCY, default 1)
 - Bug parser depends on Cursor Bugbot comment format which may change
 - Fix generator has a 10-minute timeout for claude -p
 - Git operations have a 2-minute timeout

@@ -18,6 +18,7 @@ export interface Config {
   claudeModel: string | null;
   claudeEffort: ClaudeEffort | null;
   claudeTimeoutMs: number;
+  concurrency: number;
   logLevel: LogLevel;
 }
 
