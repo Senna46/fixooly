@@ -15,6 +15,7 @@ Monitors open pull requests for Cursor Bugbot review comments, parses bug report
 - **Single-instance lock**: File-based lock prevents multiple daemon instances from running concurrently
 - **Fix summary comments**: Posts a summary comment on the PR listing all fixed issues with commit link
 - **Auto-discovery**: Automatically monitors all repositories accessible to the GitHub App
+- **Parallel PR processing**: Configurable concurrency with isolated git worktrees per PR
 - **Docker support**: Production-ready Dockerfile and docker-compose.yml
 
 ## Prerequisites
@@ -127,6 +128,7 @@ Monitored repositories are auto-discovered from the GitHub App installations.
 | `AUTOFIX_CLAUDE_MODEL` | No | CLI default | Claude model alias or id. `opus` tracks the latest Opus release |
 | `AUTOFIX_CLAUDE_EFFORT` | No | CLI default | Effort level: `low`, `medium`, `high`, `xhigh`, or `max` |
 | `AUTOFIX_CLAUDE_TIMEOUT_SECONDS` | No | `600` | Timeout for one `claude -p` fix run |
+| `AUTOFIX_CONCURRENCY` | No | `1` | Maximum number of PRs to fix in parallel |
 | `AUTOFIX_LOG_LEVEL` | No | `info` | Log level (debug/info/warn/error) |
 
 ### Retry policy
@@ -178,11 +180,12 @@ flowchart TD
 
 | Module | Responsibility |
 |---|---|
-| `main.ts` | `FixoolyDaemon` polling loop, graceful shutdown, single-instance lock |
+| `main.ts` | `FixoolyDaemon` polling loop, parallel PR processing, graceful shutdown |
 | `config.ts` | Loads and validates `AUTOFIX_*` environment variables |
 | `bugbotMonitor.ts` | Efficient repo-level scanning, resolved thread filtering, bug discovery |
 | `bugParser.ts` | Parses `cursor[bot]` comment bodies into structured `BugbotBug` objects |
-| `fixGenerator.ts` | Clones repos, runs `claude -p`, commits and pushes fixes |
+| `fixGenerator.ts` | Clones repos, creates worktrees, runs `claude -p`, commits and pushes fixes |
+| `concurrency.ts` | ConcurrencyLimiter and KeyedMutex utilities for parallel processing |
 | `githubClient.ts` | Octokit wrapper: GitHub App auth, repo-level comments, GraphQL threads, PR details |
 | `state.ts` | SQLite tracking of processed bug IDs to prevent duplicates |
 | `types.ts` | Shared TypeScript interfaces |

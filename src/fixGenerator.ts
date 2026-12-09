@@ -1,12 +1,15 @@
 // Fix generation module for Fixooly.
-// Clones the target repository locally, checks out the PR head branch,
-// runs claude -p with edit and exploration tools to fix detected Cursor Bugbot bugs,
-// then commits and pushes the fix directly to the PR head branch.
+// Clones the target repository locally, creates an isolated git worktree
+// for each PR, runs claude -p with edit and exploration tools to fix
+// detected Cursor Bugbot bugs, then commits and pushes the fix directly
+// to the PR head branch.
 // Uses GitHub App installation tokens for git authentication.
 // Includes project structure, documentation, PR diff, changed file contents,
 // and related file imports as context for accurate, well-integrated fixes.
+// Worktrees allow multiple PRs (even from the same repo) to be fixed in
+// parallel without interfering with each other.
 // Limitations: Requires git CLI. Claude may not fix all bugs or may
-//   introduce new issues. Only one fix generation runs at a time per PR.
+//   introduce new issues.
 
 import { execFile, spawn } from "child_process";
 import { existsSync } from "fs";
@@ -15,6 +18,7 @@ import { mkdir, rm } from "fs/promises";
 import { dirname, join, resolve as pathResolve } from "path";
 import { promisify } from "util";
 
+import { KeyedMutex } from "./concurrency.js";
 import { logger } from "./logger.js";
 import type { BugbotBug, Config, FixResult, PullRequest } from "./types.js";
 
@@ -59,9 +63,12 @@ const execFileAsync = promisify(execFile);
 
 export class FixGenerator {
   private config: Config;
-  private currentGitToken: string | null = null;
   private botName: string = "fixooly[bot]";
   private botEmail: string = "fixooly[bot]@users.noreply.github.com";
+
+  // Serializes clone/fetch per repository so concurrent PR fixes on the
+  // same repo don't race during the shared-clone setup phase.
+  private repoMutex = new KeyedMutex();
 
   constructor(config: Config) {
     this.config = config;
@@ -79,32 +86,40 @@ export class FixGenerator {
   async fixBugsOnPrBranch(
     pr: PullRequest,
     bugs: BugbotBug[],
-    gitToken?: string
+    gitToken: string
   ): Promise<FixResult | null> {
     if (bugs.length === 0) {
       logger.info("No bugs to fix.");
       return null;
     }
 
-    this.currentGitToken = gitToken ?? null;
+    let worktreeDir: string | null = null;
+    const repoDir = join(this.config.workDir, pr.owner, pr.repo);
 
     try {
-      const repoDir = await this.ensureRepoClone(pr);
-      await this.checkoutPrBranch(repoDir, pr);
+      // Phase 1: Ensure the shared clone exists and is up to date.
+      // Serialized per repo so concurrent PR fixes don't race on clone/fetch.
+      await this.ensureRepoCloneWithLock(pr, gitToken);
 
-      const prDiff = await this.getPrDiff(repoDir, pr);
+      // Phase 2: Create an isolated worktree for this PR so multiple PRs
+      // (even from the same repo) can be fixed in parallel.
+      worktreeDir = await this.prepareWorktree(repoDir, pr);
+
+      // Phase 3: Gather context from the worktree
+      const prDiff = await this.getPrDiff(worktreeDir, pr, gitToken);
       const changedFileContents = await this.getChangedFileContents(
-        repoDir,
+        worktreeDir,
         prDiff
       );
-      const projectStructure = await this.getProjectStructure(repoDir);
-      const projectDocs = await this.getProjectDocumentation(repoDir);
+      const projectStructure = await this.getProjectStructure(worktreeDir);
+      const projectDocs = await this.getProjectDocumentation(worktreeDir);
       const relatedFileContents = await this.getRelatedFileContents(
-        repoDir,
+        worktreeDir,
         bugs,
         new Set(changedFileContents.keys())
       );
 
+      // Phase 4: Generate fix
       const prompt = this.buildFixPrompt(
         bugs,
         prDiff,
@@ -115,12 +130,13 @@ export class FixGenerator {
       );
 
       const claudeOutput = await this.runClaudeFix(
-        repoDir,
+        worktreeDir,
         prompt,
         bugs.length
       );
 
-      const hasChanges = await this.hasUncommittedChanges(repoDir);
+      // Phase 5: Check for changes and push
+      const hasChanges = await this.hasUncommittedChanges(worktreeDir);
       if (!hasChanges) {
         logger.info("Claude did not make any changes. No fix to commit.");
         return null;
@@ -128,10 +144,11 @@ export class FixGenerator {
 
       const commitSummary = parseCommitMessage(claudeOutput);
       const commitSha = await this.commitAndPush(
-        repoDir,
+        worktreeDir,
         pr.headRef,
         bugs,
-        commitSummary
+        commitSummary,
+        gitToken
       );
 
       const fixDetails = parseFixDetails(claudeOutput);
@@ -163,22 +180,37 @@ export class FixGenerator {
       }
       throw error;
     } finally {
-      this.currentGitToken = null;
+      if (worktreeDir) {
+        await this.cleanupWorktree(repoDir, worktreeDir);
+      }
     }
   }
 
   // ============================================================
-  // Repository cloning and management
+  // Repository cloning and management (serialized per repo)
   // ============================================================
 
-  private async ensureRepoClone(pr: PullRequest): Promise<string> {
+  private async ensureRepoCloneWithLock(
+    pr: PullRequest,
+    gitToken: string
+  ): Promise<string> {
+    const repoKey = `${pr.owner}/${pr.repo}`;
+    return this.repoMutex.withLock(repoKey, () =>
+      this.ensureRepoClone(pr, gitToken)
+    );
+  }
+
+  private async ensureRepoClone(
+    pr: PullRequest,
+    gitToken: string
+  ): Promise<string> {
     await mkdir(this.config.workDir, { recursive: true });
 
     const repoDir = join(this.config.workDir, pr.owner, pr.repo);
 
     if (existsSync(join(repoDir, ".git"))) {
       logger.debug("Fetching latest for existing clone.", { repoDir });
-      await this.execGit(repoDir, ["fetch", "--all", "--prune"]);
+      await this.execGit(repoDir, ["fetch", "--all", "--prune"], gitToken);
     } else {
       logger.info("Cloning repository.", {
         owner: pr.owner,
@@ -191,76 +223,92 @@ export class FixGenerator {
         "clone",
         cloneUrl,
         join(pr.owner, pr.repo),
-      ]);
+      ], gitToken);
     }
 
     return repoDir;
   }
 
   // ============================================================
-  // Branch operations
+  // Worktree management
   // ============================================================
 
-  private async checkoutPrBranch(
+  // Create an isolated worktree for the given PR. The worktree starts at
+  // the PR's head commit in detached HEAD mode so multiple PRs from the
+  // same repo (even the same branch) don't conflict.
+  private async prepareWorktree(
     repoDir: string,
     pr: PullRequest
-  ): Promise<void> {
-    // A previous run may have died mid-rebase (e.g. rebase --abort failed
-    // after a conflicted push retry). reset/clean do not clear rebase
-    // metadata, and checkout fails while a rebase is in progress.
-    await this.clearInProgressRebase(repoDir);
+  ): Promise<string> {
+    const worktreeBase = join(
+      this.config.workDir,
+      ".worktrees",
+      pr.owner,
+      pr.repo
+    );
+    await mkdir(worktreeBase, { recursive: true });
+    const worktreeDir = join(worktreeBase, `pr-${pr.number}`);
 
-    // Discard any leftover changes from a previous run (e.g. crash after
-    // claude -p edited files but before commit/push completed).
-    await this.execGit(repoDir, ["reset", "--hard", "HEAD"]);
-    await this.execGit(repoDir, ["clean", "-fd"]);
-
-    await this.execGit(repoDir, ["fetch", "--all", "--prune"]);
-    await this.execGit(repoDir, ["checkout", `origin/${pr.headRef}`]);
-
-    try {
-      await this.execGit(repoDir, ["checkout", pr.headRef]);
-      await this.execGit(repoDir, ["reset", "--hard", `origin/${pr.headRef}`]);
-    } catch {
-      await this.execGit(repoDir, [
-        "checkout",
-        "-b",
-        pr.headRef,
-        `origin/${pr.headRef}`,
-      ]);
-    }
-  }
-
-  // Clear a rebase left in progress by a previous run. Prefers a regular
-  // rebase --abort; when that fails too (the state may be corrupt), removes
-  // the rebase metadata directories directly so the shared clone stays usable.
-  private async clearInProgressRebase(repoDir: string): Promise<void> {
-    const rebaseDirs: string[] = [];
-    for (const name of ["rebase-merge", "rebase-apply"]) {
-      const gitPath = (
-        await this.execGit(repoDir, ["rev-parse", "--git-path", name])
-      ).trim();
-      const absolutePath = pathResolve(repoDir, gitPath);
-      if (existsSync(absolutePath)) {
-        rebaseDirs.push(absolutePath);
+    // Remove stale worktree from a crashed previous run
+    if (existsSync(worktreeDir)) {
+      logger.debug("Removing stale worktree from a previous run.", {
+        worktreeDir,
+      });
+      try {
+        await this.execGit(repoDir, [
+          "worktree",
+          "remove",
+          "--force",
+          worktreeDir,
+        ]);
+      } catch {
+        await rm(worktreeDir, { recursive: true, force: true });
+        try {
+          await this.execGit(repoDir, ["worktree", "prune"]);
+        } catch {
+          // best-effort
+        }
       }
     }
-    if (rebaseDirs.length === 0) return;
 
-    logger.warn("Clearing rebase left in progress by a previous run.", {
-      repoDir,
+    // Create worktree in detached HEAD mode at the PR's head commit
+    await this.execGit(repoDir, [
+      "worktree",
+      "add",
+      "--detach",
+      worktreeDir,
+      `origin/${pr.headRef}`,
+    ]);
+
+    logger.debug("Worktree created.", {
+      worktreeDir,
+      prNumber: pr.number,
+      headRef: pr.headRef,
     });
 
+    return worktreeDir;
+  }
+
+  // Remove a worktree after a fix attempt completes (success or failure).
+  private async cleanupWorktree(
+    repoDir: string,
+    worktreeDir: string
+  ): Promise<void> {
     try {
-      await this.execGit(repoDir, ["rebase", "--abort"]);
+      await this.execGit(repoDir, [
+        "worktree",
+        "remove",
+        "--force",
+        worktreeDir,
+      ]);
     } catch {
-      for (const rebaseDir of rebaseDirs) {
-        await rm(rebaseDir, { recursive: true, force: true });
+      // If git worktree remove fails, clean up manually
+      try {
+        await rm(worktreeDir, { recursive: true, force: true });
+        await this.execGit(repoDir, ["worktree", "prune"]);
+      } catch {
+        logger.warn("Failed to clean up worktree.", { worktreeDir });
       }
-      logger.warn(
-        "git rebase --abort failed; removed rebase metadata directly.",
-        { repoDir, rebaseDirs }
-      );
     }
   }
 
@@ -445,9 +493,6 @@ export class FixGenerator {
             stderr: stderr.substring(0, 1000) || "(empty)",
             stdoutTail: stdout.substring(Math.max(0, stdout.length - 2000)) || "(empty)",
           });
-          // The actionable cause (usage limit, expired auth) is printed by the
-          // CLI rather than raised as an exit reason, so carry it in the error
-          // message — callers classify failures from that message alone.
           reject(
             new Error(
               `claude -p fix generation exited with code ${code}. ${extractFailureDetail(stdout, stderr)}`
@@ -678,12 +723,16 @@ export class FixGenerator {
   // PR context: diff and changed file contents
   // ============================================================
 
-  private async getPrDiff(repoDir: string, pr: PullRequest): Promise<string> {
+  private async getPrDiff(
+    dir: string,
+    pr: PullRequest,
+    gitToken: string
+  ): Promise<string> {
     try {
-      const diff = await this.execGit(repoDir, [
+      const diff = await this.execGit(dir, [
         "diff",
         `origin/${pr.baseRef}...HEAD`,
-      ]);
+      ], gitToken);
 
       logger.info("Retrieved PR diff.", {
         diffLength: diff.length,
@@ -757,18 +806,19 @@ export class FixGenerator {
   // Git operations
   // ============================================================
 
-  private async hasUncommittedChanges(repoDir: string): Promise<boolean> {
-    const result = await this.execGit(repoDir, ["status", "--porcelain"]);
+  private async hasUncommittedChanges(dir: string): Promise<boolean> {
+    const result = await this.execGit(dir, ["status", "--porcelain"]);
     return result.trim().length > 0;
   }
 
   private async commitAndPush(
-    repoDir: string,
+    dir: string,
     branchName: string,
     bugs: BugbotBug[],
-    commitSummary: string | null
+    commitSummary: string | null,
+    gitToken: string
   ): Promise<string> {
-    await this.execGit(repoDir, ["add", "-A"]);
+    await this.execGit(dir, ["add", "-A"]);
 
     const title = commitSummary
       ? commitSummary
@@ -779,26 +829,30 @@ export class FixGenerator {
     const bugTitles = bugs.map((b) => `- ${b.title}`).join("\n");
     const commitMessage = `${title}\n\n${bugTitles}\n\nApplied via Fixooly`;
 
-    await this.execGit(repoDir, [
+    await this.execGit(dir, [
       "-c", `user.name=${this.botName}`,
       "-c", `user.email=${this.botEmail}`,
       "commit", "-m", commitMessage,
     ]);
 
-    await this.pushWithRebaseRetry(repoDir, branchName);
+    await this.pushWithRebaseRetry(dir, branchName, gitToken);
 
     // Read the sha only after pushing: a rebase retry rewrites the commit.
-    return (await this.execGit(repoDir, ["rev-parse", "HEAD"])).trim();
+    return (await this.execGit(dir, ["rev-parse", "HEAD"])).trim();
   }
 
-  private async pushBranch(repoDir: string, branchName: string): Promise<void> {
-    if (this.config.pushToken) {
-      await this.execGitWithToken(repoDir, this.config.pushToken, [
-        "push", "origin", branchName,
-      ]);
-    } else {
-      await this.execGit(repoDir, ["push", "origin", branchName]);
-    }
+  private async pushBranch(
+    dir: string,
+    branchName: string,
+    gitToken: string
+  ): Promise<void> {
+    // Worktrees operate in detached HEAD, so push HEAD to the remote branch.
+    const pushToken = this.config.pushToken ?? gitToken;
+    await this.execGit(
+      dir,
+      ["push", "origin", `HEAD:refs/heads/${branchName}`],
+      pushToken
+    );
   }
 
   // Push, and when the branch moved while the fix was being generated
@@ -807,12 +861,13 @@ export class FixGenerator {
   // A rebase conflict aborts cleanly and rethrows the original push error
   // so the normal retry policy takes over.
   private async pushWithRebaseRetry(
-    repoDir: string,
-    branchName: string
+    dir: string,
+    branchName: string,
+    gitToken: string
   ): Promise<void> {
     for (let attempt = 0; ; attempt++) {
       try {
-        await this.pushBranch(repoDir, branchName);
+        await this.pushBranch(dir, branchName, gitToken);
         return;
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
@@ -828,18 +883,18 @@ export class FixGenerator {
           { branchName, attempt: attempt + 1 }
         );
 
-        await this.execGit(repoDir, ["fetch", "origin", branchName]);
+        await this.execGit(dir, ["fetch", "origin", branchName], gitToken);
         try {
-          await this.execGit(repoDir, [
+          await this.execGit(dir, [
             "-c", `user.name=${this.botName}`,
             "-c", `user.email=${this.botEmail}`,
             "rebase", `origin/${branchName}`,
           ]);
         } catch {
           try {
-            await this.execGit(repoDir, ["rebase", "--abort"]);
+            await this.execGit(dir, ["rebase", "--abort"]);
           } catch {
-            logger.warn("git rebase --abort failed; next run resets the clone.", {
+            logger.warn("git rebase --abort failed; worktree will be cleaned up.", {
               branchName,
             });
           }
@@ -853,42 +908,14 @@ export class FixGenerator {
     }
   }
 
-  private buildGitAuthArgs(): string[] {
-    if (!this.currentGitToken) return [];
-    const encoded = Buffer.from(
-      `x-access-token:${this.currentGitToken}`
-    ).toString("base64");
-    return ["-c", `http.https://github.com/.extraheader=Authorization: basic ${encoded}`];
-  }
-
-  private async execGitWithToken(
+  private async execGit(
     cwd: string,
-    token: string,
-    args: string[]
+    args: string[],
+    token: string | null = null
   ): Promise<string> {
-    const encoded = Buffer.from(`x-access-token:${token}`).toString("base64");
-    const authArgs = [
-      "-c", `http.https://github.com/.extraheader=Authorization: basic ${encoded}`,
-    ];
-    const fullArgs = [...authArgs, ...args];
-    logger.debug(`git ${args.join(" ")} (with push token)`, { cwd });
-    try {
-      const { stdout } = await execFileAsync("git", fullArgs, {
-        cwd,
-        maxBuffer: 10 * 1024 * 1024,
-        timeout: 2 * 60 * 1000,
-      });
-      return stdout;
-    } catch (error) {
-      const execError = error as { message?: string; stderr?: string };
-      const sanitized = sanitizeGitError(execError.message ?? "");
-      throw new Error(`git ${args[0]} failed: ${sanitized}`);
-    }
-  }
-
-  private async execGit(cwd: string, args: string[]): Promise<string> {
     logger.debug(`git ${args.join(" ")}`, { cwd });
-    const fullArgs = [...this.buildGitAuthArgs(), ...args];
+    const authArgs = buildGitAuthArgs(token);
+    const fullArgs = [...authArgs, ...args];
     try {
       const { stdout } = await execFileAsync("git", fullArgs, {
         cwd,
@@ -916,6 +943,18 @@ export class FixGenerator {
       throw error;
     }
   }
+}
+
+// ============================================================
+// Utility: build git auth header args from a token
+// ============================================================
+
+function buildGitAuthArgs(token: string | null): string[] {
+  if (!token) return [];
+  const encoded = Buffer.from(
+    `x-access-token:${token}`
+  ).toString("base64");
+  return ["-c", `http.https://github.com/.extraheader=Authorization: basic ${encoded}`];
 }
 
 // ============================================================

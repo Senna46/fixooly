@@ -60,6 +60,10 @@ export function loadConfig(): Config {
       process.env.AUTOFIX_CLAUDE_TIMEOUT_SECONDS,
       DEFAULT_CLAUDE_TIMEOUT_SECONDS
     ) * 1000;
+  const concurrency = parsePositiveInt(
+    process.env.AUTOFIX_CONCURRENCY,
+    1
+  );
   const logLevel = parseLogLevel(process.env.AUTOFIX_LOG_LEVEL);
 
   return {
@@ -72,6 +76,7 @@ export function loadConfig(): Config {
     claudeModel,
     claudeEffort,
     claudeTimeoutMs,
+    concurrency,
     logLevel,
   };
 }
